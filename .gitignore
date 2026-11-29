@@ -20,3 +20,6 @@ gurobi.log
 .vscode/
 .idea/
 .venv.nosync/
+
+# Funktionstests der Hauptstudie
+results/study_quick/
