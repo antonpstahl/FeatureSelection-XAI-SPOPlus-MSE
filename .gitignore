@@ -23,3 +23,6 @@ gurobi.log
 
 # Funktionstests der Hauptstudie
 results/study_quick/
+
+# Testvorhersagen (Zwischenspeicher, groß)
+results/**/predictions_*.npz

@@ -26,6 +26,11 @@ in models.csv noch fehlen, und hängt sie an die vorhandenen Tabellen an. Daten,
 Permutationen hängen nur vom Seed ab, die Vergleiche mit schon gerechneten Modellen bleiben
 also gepaart.
 
+Zwischenspeicher: Alle Auswertungen lesen nur die gespeicherten Tabellen. Zusätzlich speichert
+``run`` die Testvorhersagen jedes Modells (predictions_<modell>.npz, nicht in Git), sodass neue
+Kennzahlen auf den Vorhersagen ohne erneutes Training berechnet werden können
+(``prediction_quality``). Für schon gerechnete Modelle holt ``cache_predictions`` das einmalig nach.
+
 Aufruf (Repo-Wurzel):
     uv run python src/study.py --problem knapsack            # Standardraster
     uv run python src/study.py --problem shortest_path --quick  # Funktionstest in Sekunden
@@ -41,7 +46,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 from importlib.metadata import version
 from itertools import product
 from multiprocessing import get_context
@@ -54,6 +59,7 @@ import pyepo
 import torch
 from interpret.glassbox import ExplainableBoostingRegressor
 from scipy import stats
+from scipy.stats import rankdata
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -233,6 +239,7 @@ def _job(cfg, size, seed, deg, family, loss, Xtr, Ctr, Xte, Cte, zte):
         a, s = ps.scale_fit(fitted.predict(Xtr), Ctr, shift=cfg.problem == "shortest_path")
 
     base, t_solve, t_pfi, rows = pfi(om, fitted.predict, Xte, Cte, zte, a, s, cfg.K, seed)
+    pred = None if family == "truth" else ((family, loss, seed, deg), fitted.predict(Xte).astype(np.float32))
     model_row = key | dict(mse=base[0], mse_adj=base[1], regret=base[2], scale_a=a, scale_s=s,
                            t_label=fitted.t_label, t_train=fitted.t_train,
                            t_fit=fitted.t_label + fitted.t_train, t_solve=t_solve,
@@ -253,7 +260,7 @@ def _job(cfg, size, seed, deg, family, loss, Xtr, Ctr, Xte, Cte, zte):
         term_rows = [key | dict(target=i, feature=FEATURES[j], importance=fitted.per_target[i, j],
                                 true_b=B[i, j])
                      for i, j in cells]
-    return [model_row], feature_rows, coef_rows, term_rows
+    return [model_row], feature_rows, coef_rows, term_rows, pred
 
 
 def _init_worker():
@@ -319,6 +326,45 @@ def _write_csv(df, path):
     tmp.replace(path)
 
 
+def _map(fn, jobs, n_jobs, label):
+    """Jobs seriell (n_jobs = 1) oder in parallelen Prozessen abarbeiten, mit Fortschrittsanzeige."""
+    results = []
+    if n_jobs == 1:
+        _init_worker()
+        for i, job in enumerate(jobs, 1):
+            results.append(fn(*job))
+            print(f"\r{label}: {i}/{len(jobs)} Jobs", end="", flush=True)
+    else:
+        with ProcessPoolExecutor(n_jobs, mp_context=get_context("spawn"), initializer=_init_worker) as ex:
+            futures = [ex.submit(fn, *job) for job in jobs]
+            for i, f in enumerate(as_completed(futures), 1):
+                results.append(f.result())
+                print(f"\r{label}: {i}/{len(jobs)} Jobs", end="", flush=True)
+    print(flush=True)
+    return results
+
+
+def pred_path(target, family, loss):
+    """Datei mit den Testvorhersagen eines Modells (je Instanz ein Array n_test × d, float32)."""
+    return target / f"predictions_{family}_{loss.replace('+', 'plus')}.npz"
+
+
+def _save_predictions(target, preds):
+    """preds: Liste von ((family, loss, seed, deg), Array) oder None; je Modell eine npz-Datei."""
+    by_model = {}
+    for item in preds:
+        if item is not None:
+            (fam, loss, seed, deg), P = item
+            by_model.setdefault((fam, loss), {})[f"s{seed}_d{deg}"] = P
+    for (fam, loss), arrays in by_model.items():
+        path = pred_path(target, fam, loss)
+        if path.exists():  # nur fehlende Instanzen ergänzen
+            arrays = dict(np.load(path)) | arrays
+        tmp = path.with_name(path.stem + ".tmp.npz")
+        np.savez_compressed(tmp, **arrays)
+        tmp.replace(path)
+
+
 def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
     """Raster einer Konfiguration abarbeiten; je Instanzgröße ein Ordner mit den CSVs und meta.json.
 
@@ -363,19 +409,7 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
             instances.append(instance_row(cfg, size, seed, deg, Wte))
             jobs += [(cfg, size, seed, deg, fam, loss, Xtr, Ctr, Xte, Cte, zte) for fam, loss in todo]
 
-        results = []
-        if n_jobs == 1:
-            for i, job in enumerate(jobs, 1):
-                results.append(_job(*job))
-                print(f"\r{cfg.problem} size {size}: {i}/{len(jobs)} Jobs", end="", flush=True)
-        else:
-            with ProcessPoolExecutor(n_jobs, mp_context=get_context("spawn"),
-                                     initializer=_init_worker) as ex:
-                futures = [ex.submit(_job, *job) for job in jobs]
-                for i, f in enumerate(as_completed(futures), 1):
-                    results.append(f.result())
-                    print(f"\r{cfg.problem} size {size}: {i}/{len(jobs)} Jobs", end="", flush=True)
-        print(flush=True)
+        results = _map(_job, jobs, n_jobs, f"{cfg.problem} size {size}")
 
         order = ["seed", "deg", "model", "loss"]
         target.mkdir(parents=True, exist_ok=True)
@@ -390,6 +424,9 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
                 _write_csv(df.sort_values(order + extra), path)
         if not done:
             _write_csv(pd.DataFrame(instances), target / "instances.csv")
+            for f in target.glob("predictions_*.npz"):
+                f.unlink()  # Reste eines früheren Laufs (overwrite)
+        _save_predictions(target, [r[4] for r in results])
         run_meta = dict(config=asdict(replace(cfg, sizes=(size,))), models=[list(m) for m in todo],
                         ebm_params=EBM_PARAMS, n_jobs=n_jobs, wall_time_s=time.perf_counter() - t_start,
                         finished=datetime.now().isoformat(timespec="seconds"), hardware=hardware())
@@ -399,6 +436,195 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
         (target / "meta.json").write_text(json.dumps(run_meta, indent=2, ensure_ascii=False))
         print(f"{cfg.problem} size {size}: fertig in {(time.perf_counter() - t_start) / 60:.1f} min -> {target}",
               flush=True)
+
+
+def _cfg_from_meta(c):
+    """Config aus dem in meta.json gespeicherten Dictionary (Listen wieder als Tupel)."""
+    kw = {k: v for k, v in c.items() if k in Config.__dataclass_fields__}
+    kw = {k: tuple(map(tuple, v)) if k == "models" else tuple(v) if isinstance(v, list) else v
+          for k, v in kw.items()}
+    return Config(**kw)
+
+
+def _pred_job(cfg, size, seed, deg, family, loss, Xtr, Ctr, Xte, Cte, zte, regret_ref):
+    om = ps.opt_model(cfg.problem, cfg.design, size, seed)
+    ps.solve(om, Cte[:1])
+    fitted = FAMILIES[family](om, Xtr, Ctr, loss, seed, cfg)
+    P = fitted.predict(Xte)
+    W, _ = ps.solve(om, P)
+    regret = ps.sense(om) * ((W * Cte).sum(1) - zte).sum() / np.abs(zte).sum()
+    return ((family, loss, seed, deg), P.astype(np.float32)), regret - regret_ref
+
+
+def cache_predictions(problem, design="pyepo", root=RESULTS, n_jobs=None):
+    """Testvorhersagen schon gerechneter Modelle einmalig nachholen (für Läufe vor dem Zwischenspeicher).
+
+    Trainiert jedes Modell ohne PFI neu, mit derselben Konfiguration, denselben Daten und demselben
+    Seed, und speichert die Vorhersagen. Zur Kontrolle wird der Regret neu berechnet und mit
+    models.csv verglichen; die größte Abweichung wird ausgegeben. Sie ist 0, außer beim
+    SPO+-Training auf dem kürzesten Weg: Dort traten beim Nachholen in 3 von 40 Instanzen
+    (10×10) Abweichungen bis 0,2 % des Regrets auf, vermutlich weil das LP im Training mehrere
+    optimale Lösungen hat und der Löser nicht immer dieselbe liefert. Modelle mit vorhandener
+    Vorhersagedatei werden übersprungen.
+    """
+    n_jobs = n_jobs or max(1, (os.cpu_count() or 1) - 2)
+    for size, m in meta(problem, design, root).items():
+        cfg = _cfg_from_meta(m["config"])
+        target = out_dir(cfg, size, root)
+        mdf = pd.read_csv(target / "models.csv")
+        todo = [(f, l) for f, l in sorted(set(zip(mdf.model, mdf.loss)))
+                if f != "truth" and not pred_path(target, f, l).exists()]
+        if not todo:
+            print(f"{problem} size {size}: Vorhersagen vorhanden, übersprungen", flush=True)
+            continue
+        ref = mdf.set_index(["seed", "deg", "model", "loss"]).regret
+        jobs = []
+        for seed, deg in product(cfg.seeds, cfg.degs):
+            om = ps.opt_model(problem, cfg.design, size, seed)
+            X, C, _ = ps.make_data(problem, cfg.design, size, cfg.n_test + cfg.n_train, deg, cfg.noise, seed)
+            Xte, Cte, Xtr, Ctr = X[:cfg.n_test], C[:cfg.n_test], X[cfg.n_test:], C[cfg.n_test:]
+            _, zte = ps.solve(om, Cte)
+            jobs += [(cfg, size, seed, deg, f, l, Xtr, Ctr, Xte, Cte, zte, ref[(seed, deg, f, l)]) for f, l in todo]
+        t0 = time.perf_counter()
+        res = _map(_pred_job, jobs, n_jobs, f"{problem} size {size}: Vorhersagen für {', '.join(f'{f}:{l}' for f, l in todo)}")
+        _save_predictions(target, [r[0] for r in res])
+        diff = max(abs(r[1]) for r in res)
+        print(f"{problem} size {size}: gespeichert in {(time.perf_counter() - t0) / 60:.1f} min; "
+              f"größte Abweichung des Regrets von models.csv: {diff:.2e}", flush=True)
+
+
+@lru_cache(maxsize=None)
+def neutral_basis(problem, size):
+    """Orthonormalbasis der entscheidungsneutralen Richtungen des Kostenvektors (ohne Skalierung).
+
+    Kürzester Weg: Addiert man zu jeder Kante (u, v) die Differenz π_u − π_v beliebiger Knotenwerte π,
+    ändern sich die Kosten aller Wege von s nach t um denselben Betrag π_s − π_t, die optimale
+    Entscheidung bleibt gleich. Diese Richtungen bilden den Bildraum von Aᵀ (A = Knoten-Kanten-
+    Inzidenzmatrix, Dimension k² − 1) und enthalten die gleiche Verschiebung aller Kanten.
+    Rucksack: keine solchen Richtungen (None); neutral ist dort nur die positive Skalierung.
+    """
+    if problem != "shortest_path":
+        return None
+    arcs = ps.grid_model(size).arcs
+    A = np.zeros((size * size, len(arcs)))
+    for e, (u, v) in enumerate(arcs):
+        A[u, e], A[v, e] = 1.0, -1.0
+    U, sv, _ = np.linalg.svd(A.T, full_matrices=False)
+    return U[:, sv > 1e-9]
+
+
+def _relevant_error(P, T, N):
+    """Je Beobachtung: Fehler, der nach der besten entscheidungsneutralen Anpassung von P übrig bleibt.
+
+    min über s ≥ 0 und neutrale Richtungen von ‖T − s·P − neutral‖² / d. Das ist der Teil der
+    Abweichung von E[c|x], der die Entscheidung verändern kann.
+    """
+    if N is not None:
+        P, T = P - (P @ N) @ N.T, T - (T @ N) @ N.T
+    s = np.maximum((P * T).sum(1) / np.maximum((P * P).sum(1), 1e-12), 0.0)
+    return ((T - s[:, None] * P) ** 2).mean(1)
+
+
+def _rowcorr(A, B):
+    """Korrelation je Zeile; NaN, wenn eine Zeile konstant ist."""
+    A, B = A - A.mean(1, keepdims=True), B - B.mean(1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return (A * B).sum(1) / np.sqrt((A * A).sum(1) * (B * B).sum(1))
+
+
+def prediction_quality(problem, design="pyepo", root=RESULTS, ref="linear_mse"):
+    """Je Instanz und Modell: Wie gut treffen die Testvorhersagen E[c|x], aufgeteilt nach Entscheidungsrelevanz?
+
+    Benötigt die gespeicherten Vorhersagen (``run`` bzw. ``cache_predictions``). Spalten:
+    - mse_true: MSE der (wie beim ΔMSE skalenbereinigten) Vorhersage gegenüber E[c|x]
+    - err_relevant: Anteil davon, der nach der besten entscheidungsneutralen Anpassung je Beobachtung
+      übrig bleibt (``_relevant_error``); nur er kann die Entscheidung verändern
+    - err_neutral: mse_true − err_relevant, also Abweichungen, die die Entscheidung nicht berühren
+    - rank_corr: mittlere Rangkorrelation von ĉ und E[c|x] über die Kanten bzw. Items einer Beobachtung
+      (beim kürzesten Weg nicht invariant gegenüber den neutralen Richtungen, dort nur bedingt aussagekräftig)
+    - closer_than_ref: Anteil der Beobachtungen, in denen das Modell näher an E[c|x] liegt als ref
+    - gain_top10: Anteil der MSE-Verbesserung gegenüber ref, der auf die 10 % Beobachtungen mit den
+      höchsten wahren Kosten entfällt (nur sinnvoll, wenn das Modell insgesamt besser ist als ref)
+    """
+    mt = load(problem, "models", design, root)
+    rows = []
+    for size, m in meta(problem, design, root).items():
+        cfg = _cfg_from_meta(m["config"])
+        target = out_dir(cfg, size, root)
+        names = sorted({(f, l) for f, l in zip(mt.model, mt.loss) if f != "truth"})
+        files = {(f, l): np.load(pred_path(target, f, l)) for f, l in names if pred_path(target, f, l).exists()}
+        if not files:
+            continue
+        N = neutral_basis(problem, size)
+        scale = mt[mt["size"] == size].set_index(["seed", "deg", "model", "loss"])[["scale_a", "scale_s"]]
+        for seed, deg in product(cfg.seeds, cfg.degs):
+            X, _, _ = ps.make_data(problem, cfg.design, size, cfg.n_test + cfg.n_train, deg, cfg.noise, seed)
+            T = ps.true_cost(X[:cfg.n_test], problem=problem, design=cfg.design, size=size, deg=deg,
+                             noise=cfg.noise, seed=seed)
+            top = T.mean(1) >= np.quantile(T.mean(1), 0.9)
+            err = {}
+            for (f, l), z in files.items():
+                P = z[f"s{seed}_d{deg}"].astype(np.float64)
+                a, s = scale.loc[(seed, deg, f, l)]
+                err[f"{f}_{l}"] = (((a + s * P - T) ** 2).mean(1), _relevant_error(P, T, N), P)
+            for name, (tot, rel, P) in err.items():
+                row = dict(size=size, seed=seed, deg=deg, name=name, mse_true=tot.mean(), err_relevant=rel.mean(),
+                           err_neutral=tot.mean() - rel.mean(),
+                           rank_corr=np.nanmean(_rowcorr(rankdata(P, axis=1), rankdata(T, axis=1))))
+                if ref in err and name != ref:
+                    gain = err[ref][0] - tot
+                    row |= dict(closer_than_ref=(gain > 0).mean(),
+                                gain_top10=gain[top].sum() / gain.sum() if gain.sum() > 0 else np.nan)
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def prediction_summary(pq, by=("size", "deg")):
+    """Mittel über die Seeds je Gruppe und Modell."""
+    cols = [c for c in ["mse_true", "err_relevant", "err_neutral", "rank_corr", "closer_than_ref", "gain_top10"] if c in pq]
+    return pq.groupby([*by, "name"])[cols].mean()
+
+
+def _plain_log_labels(ax):
+    """Logarithmische y-Achse mit Dezimalzahlen statt Zehnerpotenzen beschriften (nach dem Zeichnen aufrufen)."""
+    lo, hi = ax.get_ylim()
+    narrow = np.log10(hi / lo) < 1  # weniger als eine Dekade: alle Zwischenstriche beschriften
+    def minor(y, _):
+        mant = round(y / 10 ** np.floor(np.log10(y)))
+        return f"{y:g}" if narrow or mant in (2, 5) else ""
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: f"{y:g}"))
+    ax.yaxis.set_minor_formatter(plt.FuncFormatter(minor))
+
+
+def plot_relative(problem, pq, ref="linear_mse", design="pyepo", root=RESULTS):
+    """MSE ggü. E[c|x], entscheidungsrelevanter Fehler und Regret jedes Modells relativ zu ref, über deg.
+
+    Je Instanz das Verhältnis Modell / ref, gemittelt über Seeds und Größen (95-%-KI). Werte unter 1:
+    besser als ref. Logarithmische Achse, weil die Verhältnisse bei SPO+ weit streuen.
+    """
+    m = load(problem, "models", design, root)[["size", "seed", "deg", "name", "regret"]]
+    d = pq.merge(m, on=["size", "seed", "deg", "name"])
+    keys = ["size", "seed", "deg"]
+    panels = [("mse_true", "MSE ggü. E[c|x]"), ("err_relevant", "entscheidungsrelevanter Fehler"), ("regret", "Regret")]
+    base = d[d.name == ref].set_index(keys)
+    fig, axes = plt.subplots(1, 3, figsize=(13, 3.4))
+    for ax, (col, title) in zip(axes, panels):
+        for name, g in d[d.name != ref].groupby("name"):
+            r = (g.set_index(keys)[col] / base[col]).rename("r").reset_index()
+            s = r.groupby("deg").r.agg(["mean", ps.ci95])
+            ax.errorbar(s.index, s["mean"], yerr=s["ci95"], marker="o", capsize=3,
+                        color=COLORS.get(name), label=NAMES.get(name, name))
+        ax.axhline(1, color="black", lw=0.8, ls="--")
+        ax.set_yscale("log")
+        ax.set_title(f"{title} / {NAMES.get(ref, ref)}", fontsize=10)
+        ax.set_xlabel("deg")
+        ax.set_xticks(sorted(d.deg.unique()))
+        ax.grid(alpha=0.3, which="both")
+        _plain_log_labels(ax)
+    axes[0].legend(frameon=False, fontsize=8)
+    fig.suptitle(f"{problem}: relativ zu {NAMES.get(ref, ref)} (unter 1 = besser), Mittel über Seeds und Größen", fontsize=10)
+    fig.tight_layout()
+    return fig
 
 
 # --- Laden und Auswertung ------------------------------------------------------

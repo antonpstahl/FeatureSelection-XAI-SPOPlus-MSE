@@ -15,7 +15,7 @@ Each problem is run with the PyEPO standard generator and with an own generator 
 src/prestudy.py                 generators, training, PFI, plot/analysis helpers (problem as parameter)
 src/study.py                    main study pipeline over instances (sizes × seeds × deg), CLI
 notebooks/study/variante_a.ipynb  runs the main study (Variante A) and shows results, runtimes, rank agreement, coefficients
-notebooks/study/variante_b.ipynb  adds Variante B (EBM) to the same instances: results, runtimes, shape functions, rank agreement
+notebooks/study/variante_b.ipynb  adds Variante B (EBM) to the same instances: results, decision-relevant error, runtimes, shape functions, rank agreement
 notebooks/prestudy/
   shortest_path_no_planted_effects.ipynb
   shortest_path_including_planted_effects.ipynb
@@ -44,6 +44,10 @@ Output per size: `results/study/pyepo/<problem>/size<k>/{models,features,coef,te
 The notebook `notebooks/study/variante_a.ipynb` does the same interactively (set `QUICK = True` for a smoke test).
 
 **Variante B (EBM):** one additive `ExplainableBoostingRegressor` (package `interpret-core`) per output, without pairwise interactions (`interactions=0`), otherwise interpret defaults; MSE only. Inherent importance = mean absolute shape function on the training data, averaged over outputs; per-output values go to `terms.csv`. `study.term_check` checks them against the true structure B, `study.plot_ebm_shapes` plots shape functions of one instance.
+
+**Caching:** rerunning a notebook recomputes nothing: `run` skips models already in `models.csv`, and all analysis functions read the stored CSVs. `run` also stores the test predictions of every model in `predictions_<model>.npz` per size (float32, git-ignored because of their size). New metrics on predictions therefore need no retraining. For results computed before this cache existed, `study.cache_predictions(problem)` retrains each model once without PFI (same data and seed) and checks that the recomputed regret matches `models.csv` exactly.
+
+**Decision-relevant error:** `study.prediction_quality(problem)` splits each model's error against E[c|x] into a decision-neutral part (positive scaling; for the shortest path also node-potential shifts, i.e. the range of the transposed incidence matrix) and the decision-relevant rest; `plot_relative` shows MSE, relevant error and regret relative to the linear MSE model.
 
 Variante C: add a `fit_<family>` returning `Fitted` and register it in `FAMILIES`.
 
