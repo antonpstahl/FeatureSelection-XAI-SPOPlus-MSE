@@ -9,19 +9,27 @@ Polynomgrad deg dieselbe Kette:
 2. Training: jedes Modell aus ``MODELS`` (Familie, Trainingsziel), z. B. lineare Regression
    mit MSE und mit SPO+. Gleicher Seed -> gleiche Initialisierung und Batch-Reihenfolge.
 3. Optimierung der Testinstanzen mit der Vorhersage, Bewertung über MSE und normierten Regret.
-4. Erklärung: modellinhärente Wichtigkeit (lineares Modell: Koeffizienten) und PFI mit
-   ΔMSE, ΔMSE skalenbereinigt und ΔRegret (je Permutation neu optimiert).
+4. Erklärung: modellinhärente Wichtigkeit (lineares Modell: Koeffizienten, EBM: mittlerer
+   Betrag der Formfunktionen) und PFI mit ΔMSE, ΔMSE skalenbereinigt und ΔRegret (je
+   Permutation neu optimiert).
 5. Laufzeiten: Lösen der Trainingsentscheidungen (nur SPO+), Training, Lösen der Testmenge, PFI.
 
 Die wahre Kostenfunktion E[c|x] des Generators läuft als Referenz mit (model = "truth").
 
-Erweiterung um Variante B (Gradient Boosting/EBM) und C (neuronales Netz + SHAP): eine
-Funktion ``fit_<familie>(om, X, C, loss, seed, cfg) -> Fitted`` schreiben, in ``FAMILIES``
-eintragen und in ``Config.models`` aufnehmen. PFI, Bewertung und Speichern bleiben gleich.
+Varianten: A = lineare Regression mit MSE und SPO+ (``fit_linear``), B = Explainable Boosting
+Machine mit MSE (``fit_ebm``). Für Variante C (neuronales Netz + SHAP) eine Funktion
+``fit_<familie>(om, X, C, loss, seed, cfg) -> Fitted`` schreiben, in ``FAMILIES`` eintragen und
+über ``Config.models`` bzw. ``--models`` aufrufen. PFI, Bewertung und Speichern bleiben gleich.
+
+Modelle lassen sich nachträglich ergänzen: ``run`` rechnet je Instanzgröße nur die Modelle, die
+in models.csv noch fehlen, und hängt sie an die vorhandenen Tabellen an. Daten, Instanzen und
+Permutationen hängen nur vom Seed ab, die Vergleiche mit schon gerechneten Modellen bleiben
+also gepaart.
 
 Aufruf (Repo-Wurzel):
     uv run python src/study.py --problem knapsack            # Standardraster
     uv run python src/study.py --problem shortest_path --quick  # Funktionstest in Sekunden
+    uv run python src/study.py --problem knapsack --models ebm:mse  # Variante B ergänzen
 """
 
 import argparse
@@ -44,6 +52,7 @@ import numpy as np
 import pandas as pd
 import pyepo
 import torch
+from interpret.glassbox import ExplainableBoostingRegressor
 from scipy import stats
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
@@ -97,6 +106,14 @@ class Fitted:
     intercept: np.ndarray | None = None
     t_label: float = 0.0                   # Lösen der wahren Trainingsentscheidungen (nur SPO+)
     t_train: float = 0.0                   # Trainingsschleife
+    per_target: np.ndarray | None = None   # Wichtigkeit je Ausgang und Merkmal (d × p), z. B. EBM
+    model: object = None                   # zugrunde liegendes Modell (zum Ansehen, wird nicht gespeichert)
+
+
+# EBM: rein additiv, also ohne paarweise Wechselwirkungen, damit jede Formfunktion genau einem
+# Merkmal gehört. Sonst Standardwerte von interpret (14 äußere Bags, 15 % der Trainingsdaten für
+# Early Stopping). n_jobs = 1, weil run() schon über Instanzen parallelisiert.
+EBM_PARAMS = dict(interactions=0, n_jobs=1)
 
 
 def fit_linear(om, X, C, loss, seed, cfg):
@@ -139,11 +156,33 @@ def fit_linear(om, X, C, loss, seed, cfg):
         predict=lambda X: model(torch.tensor(X, dtype=torch.float32)).detach().numpy(),
         inherent=np.linalg.norm(coef, axis=0) * X.std(0),
         coef=coef, coef_init=coef_init, intercept=model.bias.detach().numpy().copy(),
-        t_label=t_label, t_train=t_train,
+        t_label=t_label, t_train=t_train, model=model,
     )
 
 
-FAMILIES = {"linear": fit_linear}
+def fit_ebm(om, X, C, loss, seed, cfg):
+    """Explainable Boosting Machine (Variante B): je Ausgang (Kante bzw. Item) ein additives Modell.
+
+    ĉ_e = β_e + Σ_j f_ej(x_j) mit einer Formfunktion f_ej je Merkmal. Die EBM sagt nur eine
+    Zielgröße vorher, für d Kosten werden also d Modelle trainiert, alle mit demselben Seed. Nur
+    MSE: Die EBM wird über Boosting mit eingebautem Verlust trainiert, SPO+ ist nicht möglich.
+    Modellinhärente Wichtigkeit von x_j: mittlerer Betrag von f_ej(x_j) auf den Trainingsdaten
+    (``term_importances``), gemittelt über die d Ausgänge; ``per_target`` hält die Werte je Ausgang.
+    """
+    if loss != "mse":
+        raise ValueError("EBM nur mit MSE (eigener Verlust wie SPO+ nicht möglich)")
+    t0 = time.perf_counter()
+    models = [ExplainableBoostingRegressor(random_state=seed, **EBM_PARAMS).fit(X, C[:, e])
+              for e in range(C.shape[1])]
+    t_train = time.perf_counter() - t0
+    per_target = np.array([m.term_importances() for m in models])  # d × p
+    return Fitted(
+        predict=lambda X: np.column_stack([m.predict(X) for m in models]),
+        inherent=per_target.mean(0), per_target=per_target, model=models, t_train=t_train,
+    )
+
+
+FAMILIES = {"linear": fit_linear, "ebm": fit_ebm}
 
 
 # --- Bewertung und PFI -------------------------------------------------------
@@ -201,15 +240,20 @@ def _job(cfg, size, seed, deg, family, loss, Xtr, Ctr, Xte, Cte, zte):
     inherent = fitted.inherent if fitted.inherent is not None else [np.nan] * ps.P
     feature_rows = [key | r | dict(inherent=v) for r, v in zip(rows, inherent)]
 
-    coef_rows = []
-    if fitted.coef is not None:
+    coef_rows, term_rows = [], []
+    if fitted.coef is not None or fitted.per_target is not None:
         _, B, _, _ = ps.structure(cfg.problem, cfg.design, size, seed)
-        d, p = fitted.coef.shape
+        cells = list(product(range(B.shape[0]), range(B.shape[1])))
+    if fitted.coef is not None:
         coef_rows = [key | dict(target=i, feature=FEATURES[j], coef=fitted.coef[i, j],
                                 coef_init=fitted.coef_init[i, j], intercept=fitted.intercept[i],
                                 true_b=B[i, j])
-                     for i, j in product(range(d), range(p))]
-    return model_row, feature_rows, coef_rows
+                     for i, j in cells]
+    if fitted.per_target is not None:
+        term_rows = [key | dict(target=i, feature=FEATURES[j], importance=fitted.per_target[i, j],
+                                true_b=B[i, j])
+                     for i, j in cells]
+    return [model_row], feature_rows, coef_rows, term_rows
 
 
 def _init_worker():
@@ -245,28 +289,69 @@ def hardware():
         cpu, mem = platform.processor(), None
     return dict(cpu=cpu, cores=os.cpu_count(), ram_gb=mem, os=platform.platform(),
                 python=platform.python_version(),
-                packages={p: version(p) for p in ("torch", "pyepo", "gurobipy", "numpy")})
+                packages={p: version(p) for p in ("torch", "pyepo", "gurobipy", "numpy", "interpret-core")})
 
 
 def out_dir(cfg, size, root=RESULTS):
     return root / cfg.design / cfg.problem / f"size{size}"
 
 
-def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
-    """Raster einer Konfiguration abarbeiten; je Instanzgröße ein Ordner mit vier CSVs und meta.json.
+# Tabellen je Instanzgröße und ihre Sortierung (zusätzlich zu seed, deg, model, loss)
+TABLES = {"models": [], "features": ["feature"], "coef": ["target", "feature"],
+          "terms": ["target", "feature"]}
+# Parameter, die Daten, Instanzen und Permutationen festlegen: Beim Ergänzen von Modellen
+# müssen sie mit den vorhandenen Ergebnissen übereinstimmen.
+DATA_KEYS = ("design", "seeds", "degs", "noise", "n_train", "n_test", "K")
 
-    Bereits vorhandene Größen werden übersprungen (Wiederaufnahme nach Abbruch), außer bei
-    overwrite. n_jobs = None: alle Kerne bis auf zwei. Die Ergebnisse hängen nicht von n_jobs
-    ab, die Laufzeiten schon etwas (parallele Prozesse teilen sich Speicherbandbreite); n_jobs
-    steht deshalb in meta.json.
+
+def _check_compatible(cfg, old_meta, target):
+    old = old_meta["config"]
+    same = lambda v: json.loads(json.dumps(v))  # Tupel und Listen vergleichbar machen
+    diff = {k: (old.get(k), getattr(cfg, k)) for k in DATA_KEYS if same(old.get(k)) != same(getattr(cfg, k))}
+    if diff:
+        raise ValueError(f"{target}: vorhandene Ergebnisse passen nicht zur Konfiguration "
+                         f"(vorhanden, neu): {diff}. overwrite=True oder anderen root wählen.")
+
+
+def _write_csv(df, path):
+    tmp = path.with_suffix(".tmp")
+    df.to_csv(tmp, index=False)
+    tmp.replace(path)
+
+
+def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
+    """Raster einer Konfiguration abarbeiten; je Instanzgröße ein Ordner mit den CSVs und meta.json.
+
+    Je Instanzgröße werden nur die Modelle gerechnet, die in models.csv noch fehlen. Das dient
+    der Wiederaufnahme nach Abbruch und dem nachträglichen Ergänzen, etwa von Variante B zu den
+    Ergebnissen von A. Neue Zeilen werden an die vorhandenen Tabellen angehängt, meta.json
+    bekommt je Ergänzung einen Eintrag unter "additional_runs". Die Daten-Parameter
+    (``DATA_KEYS``) müssen dabei mit den vorhandenen Ergebnissen übereinstimmen.
+    overwrite=True verwirft die vorhandenen Ergebnisse der Größe und rechnet alles neu.
+
+    n_jobs = None: alle Kerne bis auf zwei. Die Ergebnisse hängen nicht von n_jobs ab, die
+    Laufzeiten schon etwas (parallele Prozesse teilen sich Speicherbandbreite); n_jobs steht
+    deshalb in meta.json.
     """
+    for fam, _ in cfg.models:
+        if fam not in FAMILIES:
+            raise ValueError(f"unbekannte Modellfamilie {fam!r}; verfügbar: {list(FAMILIES)}")
     n_jobs = n_jobs or max(1, (os.cpu_count() or 1) - 2)
-    models = list(cfg.models) + [("truth", "none")]
+    models = [tuple(m) for m in cfg.models] + [("truth", "none")]
     for size in cfg.sizes:
         target = out_dir(cfg, size, root)
+        old_meta, done = None, set()
         if (target / "models.csv").exists() and not overwrite:
+            old_meta = json.loads((target / "meta.json").read_text())
+            _check_compatible(cfg, old_meta, target)
+            old = pd.read_csv(target / "models.csv")
+            done = set(zip(old.model, old.loss))
+        todo = [m for m in models if m not in done]
+        if not todo:
             print(f"{cfg.problem} size {size}: vorhanden, übersprungen ({target})", flush=True)
             continue
+        if done:
+            print(f"{cfg.problem} size {size}: ergänze {', '.join(f'{f}:{l}' for f, l in todo)}", flush=True)
         t_start = time.perf_counter()
         jobs, instances = [], []
         for seed, deg in product(cfg.seeds, cfg.degs):
@@ -276,7 +361,7 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
             Xte, Cte, Xtr, Ctr = X[:cfg.n_test], C[:cfg.n_test], X[cfg.n_test:], C[cfg.n_test:]
             Wte, zte = ps.solve(om, Cte)
             instances.append(instance_row(cfg, size, seed, deg, Wte))
-            jobs += [(cfg, size, seed, deg, fam, loss, Xtr, Ctr, Xte, Cte, zte) for fam, loss in models]
+            jobs += [(cfg, size, seed, deg, fam, loss, Xtr, Ctr, Xte, Cte, zte) for fam, loss in todo]
 
         results = []
         if n_jobs == 1:
@@ -294,29 +379,39 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
 
         order = ["seed", "deg", "model", "loss"]
         target.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame([r[0] for r in results]).sort_values(order).to_csv(target / "models.csv", index=False)
-        pd.DataFrame([x for r in results for x in r[1]]).sort_values(order + ["feature"]).to_csv(
-            target / "features.csv", index=False)
-        coef = [x for r in results for x in r[2]]
-        if coef:
-            pd.DataFrame(coef).sort_values(order + ["target", "feature"]).to_csv(target / "coef.csv", index=False)
-        pd.DataFrame(instances).to_csv(target / "instances.csv", index=False)
-        meta = dict(config=asdict(replace(cfg, sizes=(size,))), n_jobs=n_jobs,
-                    wall_time_s=time.perf_counter() - t_start,
-                    finished=datetime.now().isoformat(timespec="seconds"), hardware=hardware())
-        (target / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False))
-        print(f"{cfg.problem} size {size}: fertig in {meta['wall_time_s'] / 60:.1f} min -> {target}", flush=True)
+        for i, (table, extra) in enumerate(TABLES.items()):
+            path = target / f"{table}.csv"
+            df = pd.DataFrame([x for r in results for x in r[i]])
+            if done and path.exists():
+                df = pd.concat([pd.read_csv(path), df], ignore_index=True)
+            elif not done:
+                path.unlink(missing_ok=True)  # Reste eines früheren Laufs (overwrite)
+            if len(df):
+                _write_csv(df.sort_values(order + extra), path)
+        if not done:
+            _write_csv(pd.DataFrame(instances), target / "instances.csv")
+        run_meta = dict(config=asdict(replace(cfg, sizes=(size,))), models=[list(m) for m in todo],
+                        ebm_params=EBM_PARAMS, n_jobs=n_jobs, wall_time_s=time.perf_counter() - t_start,
+                        finished=datetime.now().isoformat(timespec="seconds"), hardware=hardware())
+        if old_meta:
+            old_meta.setdefault("additional_runs", []).append(run_meta)
+            run_meta = old_meta
+        (target / "meta.json").write_text(json.dumps(run_meta, indent=2, ensure_ascii=False))
+        print(f"{cfg.problem} size {size}: fertig in {(time.perf_counter() - t_start) / 60:.1f} min -> {target}",
+              flush=True)
 
 
 # --- Laden und Auswertung ------------------------------------------------------
 
-NAMES = {"linear_mse": "lin. Regression, MSE", "linear_spo+": "lin. Regression, SPO+", "truth": "wahre Kosten"}
-COLORS = {"linear_mse": ps.COLORS["mse"], "linear_spo+": ps.COLORS["spo+"], "truth": ps.COLORS["oracle"]}
+NAMES = {"linear_mse": "lin. Regression, MSE", "linear_spo+": "lin. Regression, SPO+", "ebm_mse": "EBM, MSE",
+         "truth": "wahre Kosten"}
+COLORS = {"linear_mse": ps.COLORS["mse"], "linear_spo+": ps.COLORS["spo+"], "ebm_mse": "#2e9e6b",
+          "truth": ps.COLORS["oracle"]}
 PAIRS = [("linear_mse", "linear_spo+")]  # gleiche Familie, verschiedene Trainingsziele
 
 
 def load(problem, table="models", design="pyepo", root=RESULTS):
-    """Eine Tabelle (models | features | coef | instances) über alle Instanzgrößen eines Problems.
+    """Eine Tabelle (models | features | coef | terms | instances) über alle Instanzgrößen eines Problems.
 
     Spalte ``name`` = Familie und Trainingsziel (z. B. "linear_spo+") bzw. "truth".
     """
@@ -373,12 +468,18 @@ def runtimes(problem, design="pyepo", root=RESULTS):
     return m[m.name != "truth"].groupby(["size", "name"])[cols].mean()
 
 
-def plot_instance_pfi(problem, size, seed, deg, design="pyepo", root=RESULTS):
-    """Eine Instanz im Detail: PFI (ΔMSE skalenbereinigt, ΔRegret) und Koeffizienten-Wichtigkeit je Merkmal."""
+def plot_instance_pfi(problem, size, seed, deg, design="pyepo", root=RESULTS, names=None):
+    """Eine Instanz im Detail: PFI (ΔMSE skalenbereinigt, ΔRegret) und modellinhärente Wichtigkeit je Merkmal.
+
+    Die modellinhärente Wichtigkeit (Koeffizienten bzw. EBM) hat je Modell eine eigene Skala und
+    wird deshalb als Anteil gezeigt (Summe über die Merkmale = 1). names: Auswahl der Modelle.
+    """
     f = load(problem, "features", design, root)
-    f = f[(f["size"] == size) & (f.seed == seed) & (f.deg == deg)]
-    panels = [("d_mse_adj", "ΔMSE (skalenbereinigt)"), ("d_regret", "ΔRegret"), ("inherent", "Koeffizienten ‖W[:, j]‖")]
-    names = [n for n in NAMES if n in set(f.name)]
+    f = f[(f["size"] == size) & (f.seed == seed) & (f.deg == deg)].copy()
+    f["inherent"] = f.inherent / f.groupby("name").inherent.transform("sum")
+    panels = [("d_mse_adj", "ΔMSE (skalenbereinigt)"), ("d_regret", "ΔRegret"),
+              ("inherent", "modellinhärent (Anteil)")]
+    names = [n for n in NAMES if n in set(f.name) and (names is None or n in names)]
     xs, width = np.arange(len(FEATURES)), 0.8 / len(names)
     fig, axes = plt.subplots(1, 3, figsize=(13, 3.3))
     for ax, (col, title) in zip(axes, panels):
@@ -408,18 +509,23 @@ def _tau(a, b):
     return stats.kendalltau(a, b).statistic
 
 
-def agreement(problem, design="pyepo", root=RESULTS):
+def agreement(problem, design="pyepo", root=RESULTS, models=None):
     """Je Instanz: Wie stark stimmen zwei Rangfolgen der Merkmale überein?
 
     Vergleiche (Spalte ``vergleich``):
     - "ΔMSE vs. ΔRegret": zwei Maße am selben Modell (geht für jedes Modell, auch nur-MSE-Varianten)
-    - "Koeffizienten vs. ΔMSE": gibt die PFI die modellinhärente Wichtigkeit wieder? (Leitfrage 1)
+    - "modellinhärent vs. ΔMSE": gibt die PFI die modellinhärente Wichtigkeit wieder
+      (Koeffizienten bzw. EBM)?
     - "MSE vs. SPO+ (…)": zwei Modelle, gleiches Maß (nur wo beide Trainingsziele vorliegen)
     - "Modell vs. wahre Kosten (ΔRegret)": trifft das Modell die tatsächliche Entscheidungsrelevanz?
     Kennzahlen: top_rank = Rang des wichtigsten Merkmals der ersten Rangfolge in der zweiten
-    (0 = gleiches Top-Merkmal; Vorschlag von Herrn Zähringer), tau = Kendalls τ beider Rangfolgen.
+    (0 = gleiches Top-Merkmal; Vorschlag von Herrn Zähringer), tau = Kendalls τ beider Rangfolgen
+    (im Paper nicht verwendet, da die Merkmale im PyEPO-Generator fast gleich wichtig sind).
+    models: nur diese Modelle (Namen wie "ebm_mse"); die wahren Kosten bleiben immer dabei.
     """
     f = load(problem, "features", design, root)
+    if models is not None:
+        f = f[f.name.isin(list(models) + ["truth"])]
     keys = ["size", "seed", "deg"]
     rows = []
 
@@ -432,7 +538,7 @@ def agreement(problem, design="pyepo", root=RESULTS):
         for n, d in w.items():
             add(k, "ΔMSE vs. ΔRegret", n, d.d_mse_adj, d.d_regret)
             if d.inherent.notna().all():
-                add(k, "Koeffizienten vs. ΔMSE", n, d.inherent, d.d_mse_adj)
+                add(k, "modellinhärent vs. ΔMSE", n, d.inherent, d.d_mse_adj)
             if n != "truth" and "truth" in w:
                 add(k, "Modell vs. wahre Kosten (ΔRegret)", n, d.d_regret, w["truth"].d_regret)
         for a, b in PAIRS:
@@ -464,6 +570,61 @@ def coef_check(problem, design="pyepo", root=RESULTS):
     return pd.DataFrame(rows).groupby(["size", "deg", "name"])[["corr_true_b", "corr_init", "rel_change"]].mean().round(3)
 
 
+def term_check(problem, design="pyepo", root=RESULTS):
+    """EBM je Instanz: Trifft die Wichtigkeit je Ausgang die wahre Struktur B des Generators?
+
+    Im PyEPO-Generator hängen die Kosten c_e nur von den Merkmalen mit B[e, j] = 1 ab.
+    - share_true: Anteil der Wichtigkeit, der auf diese Merkmale fällt (1 = nur auf ihnen)
+    - share_b: Anteil der Einsen in B, also der Wert von share_true bei gleichmäßig verteilter Wichtigkeit
+    - corr_true_b: Korrelation der Wichtigkeit je Ausgang und Merkmal mit B (wie bei ``coef_check``)
+    """
+    t = load(problem, "terms", design, root)
+    keys = ["size", "deg", "seed", "name"]
+    rows = [dict(zip(keys, k), share_true=g.importance[g.true_b == 1].sum() / g.importance.sum(),
+                 share_b=g.true_b.mean(), corr_true_b=np.corrcoef(g.importance, g.true_b)[0, 1])
+            for k, g in t.groupby(keys)]
+    return pd.DataFrame(rows).groupby(keys[:2] + ["name"])[["share_true", "share_b", "corr_true_b"]].mean().round(3)
+
+
+def fit_instance(problem, size, seed, deg, family="ebm", loss="mse", cfg=None):
+    """Ein Modell auf einer Instanz neu trainieren, mit denselben Daten wie im Lauf.
+
+    Gibt (Fitted, X_train) zurück, z. B. für die Formfunktionen der EBM (``Fitted.model``).
+    """
+    cfg = cfg or Config(problem=problem)
+    om = ps.opt_model(problem, cfg.design, size, seed)
+    X, _C, _ = ps.make_data(problem, cfg.design, size, cfg.n_test + cfg.n_train, deg, cfg.noise, seed)
+    Xtr, Ctr = X[cfg.n_test:], _C[cfg.n_test:]
+    return FAMILIES[family](om, Xtr, Ctr, loss, seed, cfg), Xtr
+
+
+def plot_ebm_shapes(problem, size, seed, deg, targets=(0, 1, 2), cfg=None):
+    """Formfunktionen der EBM für einige Ausgänge einer Instanz: Beitrag f_ej(x_j) je Merkmal.
+
+    Durchgezogen: Das Merkmal wirkt laut B auf diesen Ausgang, gestrichelt: wirkt nicht (die
+    Formfunktion sollte dann nahe null liegen). Trainiert das Modell dafür neu (``fit_instance``).
+    """
+    cfg = cfg or Config(problem=problem)
+    fitted, Xtr = fit_instance(problem, size, seed, deg, "ebm", "mse", cfg)
+    _, B, _, _ = ps.structure(problem, cfg.design, size, seed)
+    fig, axes = plt.subplots(1, len(targets), figsize=(4.2 * len(targets), 3.3), sharey=True, squeeze=False)
+    for ax, e in zip(axes[0], targets):
+        T = fitted.model[e].eval_terms(Xtr)  # n × p, Beitrag jedes Merkmals zur Vorhersage
+        for j, name in enumerate(FEATURES):
+            o = np.argsort(Xtr[:, j])
+            ax.plot(Xtr[o, j], T[o, j], color=plt.cm.tab10(j), ls="-" if B[e, j] else "--", lw=1.2, label=name)
+        active = ", ".join(n for j, n in enumerate(FEATURES) if B[e, j]) or "keins"
+        ax.set_title(f"Ausgang {e}, laut B wirken: {active}", fontsize=9)
+        ax.set_xlabel("Merkmalswert")
+        ax.axhline(0, color="black", lw=0.6)
+        ax.grid(alpha=0.3)
+    axes[0, 0].set_ylabel("Beitrag zur Vorhersage")
+    axes[0, 0].legend(frameon=False, fontsize=8)
+    fig.suptitle(f"EBM-Formfunktionen: {problem}, Größe {size}, Seed {seed}, deg {deg}", fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
 def instance_table(problem, design="pyepo", root=RESULTS):
     """Ergebnistabelle je Problem: Zeilen = Instanzen (size, seed, deg), Spalten = Güte, Laufzeit, Top-Merkmale.
 
@@ -487,6 +648,9 @@ def main():
     ap.add_argument("--sizes", type=int, nargs="+", help="Instanzgrößen (Standard: SP 5 10, KS 16 32)")
     ap.add_argument("--seeds", type=int, default=10, help="Anzahl Seeds je Instanzgröße (0, 1, …)")
     ap.add_argument("--degs", type=int, nargs="+", help="Polynomgrade (Standard: 1 2 4 6)")
+    ap.add_argument("--models", nargs="+", metavar="FAMILIE:VERLUST",
+                    help="Modelle, z. B. ebm:mse (Standard: linear:mse linear:spo+); "
+                         "vorhandene Modelle werden übersprungen")
     ap.add_argument("--n-jobs", type=int, help="parallele Prozesse (Standard: Kerne − 2)")
     ap.add_argument("--quick", action="store_true", help="Funktionstest mit Mini-Raster, schreibt nach results/study_quick")
     ap.add_argument("--overwrite", action="store_true", help="vorhandene Ergebnisse neu berechnen")
@@ -497,6 +661,8 @@ def main():
         kw["sizes"] = tuple(args.sizes)
     if args.degs:
         kw["degs"] = tuple(args.degs)
+    if args.models:
+        kw["models"] = tuple(tuple(m.split(":")) for m in args.models)
     root = RESULTS
     if args.quick:
         kw |= QUICK
