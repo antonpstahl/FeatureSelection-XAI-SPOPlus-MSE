@@ -26,3 +26,7 @@ results/study_quick/
 
 # Testvorhersagen (Zwischenspeicher, groß)
 results/**/predictions_*.npz
+
+# Zwischenstand und Log der Läufe
+results/**/_jobs.nosync/
+results/**/run.log

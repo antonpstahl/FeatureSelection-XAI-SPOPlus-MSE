@@ -9,17 +9,23 @@ Polynomgrad deg dieselbe Kette:
 2. Training: jedes Modell aus ``MODELS`` (Familie, Trainingsziel), z. B. lineare Regression
    mit MSE und mit SPO+. Gleicher Seed -> gleiche Initialisierung und Batch-Reihenfolge.
 3. Optimierung der Testinstanzen mit der Vorhersage, Bewertung über MSE und normierten Regret.
-4. Erklärung: modellinhärente Wichtigkeit (lineares Modell: Koeffizienten, EBM: mittlerer
-   Betrag der Formfunktionen) und PFI mit ΔMSE, ΔMSE skalenbereinigt und ΔRegret (je
+4. Erklärung: modellspezifische Wichtigkeit (lineares Modell: Koeffizienten, EBM: mittlerer
+   Betrag der Formfunktionen, MLP: mittlerer Betrag der SHAP-Werte) und PFI mit ΔMSE, ΔMSE skalenbereinigt und ΔRegret (je
    Permutation neu optimiert).
-5. Laufzeiten: Lösen der Trainingsentscheidungen (nur SPO+), Training, Lösen der Testmenge, PFI.
+5. Laufzeiten: Lösen der Trainingsentscheidungen (nur SPO+), Training, SHAP (nur MLP), Lösen der
+   Testmenge, PFI.
 
 Die wahre Kostenfunktion E[c|x] des Generators läuft als Referenz mit (model = "truth").
 
 Varianten: A = lineare Regression mit MSE und SPO+ (``fit_linear``), B = Explainable Boosting
-Machine mit MSE (``fit_ebm``). Für Variante C (neuronales Netz + SHAP) eine Funktion
+Machine mit MSE (``fit_ebm``), C = mehrschichtiges Perzeptron mit MSE und SPO+, erklärt über
+exakte SHAP-Werte (``fit_mlp``). Weitere Modelle: eine Funktion
 ``fit_<familie>(om, X, C, loss, seed, cfg) -> Fitted`` schreiben, in ``FAMILIES`` eintragen und
 über ``Config.models`` bzw. ``--models`` aufrufen. PFI, Bewertung und Speichern bleiben gleich.
+
+Generatoren (``Config.design`` bzw. ``--design``): "pyepo" (Standard der Literatur) oder
+"planted" (eigener Generator aus der Vorstudie mit kritischen, ablenkenden und Rauschmerkmalen).
+Die Ergebnisse liegen getrennt unter results/study/<design>/<problem>/size<k>/.
 
 Modelle lassen sich nachträglich ergänzen: ``run`` rechnet je Instanzgröße nur die Modelle, die
 in models.csv noch fehlen, und hängt sie an die vorhandenen Tabellen an. Daten, Instanzen und
@@ -35,20 +41,31 @@ Aufruf (Repo-Wurzel):
     uv run python src/study.py --problem knapsack            # Standardraster
     uv run python src/study.py --problem shortest_path --quick  # Funktionstest in Sekunden
     uv run python src/study.py --problem knapsack --models ebm:mse  # Variante B ergänzen
+    # beide Generatoren, beide Probleme, alle Modelle (vorhandene werden übersprungen):
+    caffeinate -i uv run python src/study.py --problem shortest_path knapsack --design pyepo planted --models linear:mse linear:spo+ ebm:mse mlp:mse mlp:spo+
+
+Fortschritt und Zwischenstand: Jeder fertige Job wird sofort gesichert (_jobs.nosync/ im Ordner der
+Instanzgröße); nach einem Abbruch denselben Befehl erneut starten, dann wird nur der Rest gerechnet.
+Je Job steht eine Zeile mit Restzeit, CPU-Zeit und Arbeitsspeicher in results/study/run.log.
 """
 
 import argparse
 import json
 import os
+import pickle
 import platform
+import resource
+import shutil
 import subprocess
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache, partial
 from importlib.metadata import version
 from itertools import product
+from math import factorial
 from multiprocessing import get_context
 from typing import Callable
 
@@ -112,7 +129,9 @@ class Fitted:
     intercept: np.ndarray | None = None
     t_label: float = 0.0                   # Lösen der wahren Trainingsentscheidungen (nur SPO+)
     t_train: float = 0.0                   # Trainingsschleife
+    t_explain: float = 0.0                 # Berechnung der SHAP-Werte (nur MLP)
     per_target: np.ndarray | None = None   # Wichtigkeit je Ausgang und Merkmal (d × p), z. B. EBM
+    explain: Callable | None = None        # post hoc: X_test -> per_target (MLP: SHAP), läuft in _job
     model: object = None                   # zugrunde liegendes Modell (zum Ansehen, wird nicht gespeichert)
 
 
@@ -121,14 +140,21 @@ class Fitted:
 # Early Stopping). n_jobs = 1, weil run() schon über Instanzen parallelisiert.
 EBM_PARAMS = dict(interactions=0, n_jobs=1)
 
+# MLP (Variante C): zwei verdeckte Schichten mit je 64 Neuronen und ReLU. Lernrate 0,001
+# (Voreinstellung von Adam) statt cfg.lr = 0,01 der linearen Regression: Mit 0,01 passt sich das
+# Netz beim SPO+-Verlust stark an die Trainingsdaten an (Prüfung 09.12.2026: Trainings-Regret
+# 0,009, Test-Regret 0,087 bei SP5, deg 6; mit 0,001 Test-Regret 0,064). Sonst gleiche
+# Einstellungen wie Variante A. SHAP-Hintergrund: zufällig gezogene Trainingsbeobachtungen.
+MLP_PARAMS = dict(hidden=(64, 64), lr=1e-3, shap_background=100)
 
-def fit_linear(om, X, C, loss, seed, cfg):
-    """Lineare Regression x -> ĉ (d Ausgänge), trainiert mit MSE oder SPO+.
+
+def _train(build, om, X, C, loss, seed, cfg):
+    """Gemeinsames PyTorch-Training der Varianten A und C, mit MSE oder SPO+.
 
     Beide Trainingsziele: Adam, gleiche Schrittzahl, linear auf 0 fallende Lernrate, zufällige
-    Initialisierung (torch-Standard) mit gleichem Seed. Modellinhärente Wichtigkeit von x_j:
-    ‖W[:, j]‖₂ · sd(x_j), also wie stark sich die Vorhersage über alle Kanten bzw. Items
-    ändert, wenn x_j um eine Standardabweichung steigt.
+    Initialisierung (torch-Standard) mit gleichem Seed, also gleiche Startwerte und gleiche
+    Batch-Reihenfolge. ``build(p, d)`` erzeugt das Modell, nachdem der Seed gesetzt ist.
+    Gibt das trainierte Modell, die Startwerte (state_dict) und die Laufzeiten zurück.
     """
     torch.manual_seed(seed)
     t0 = time.perf_counter()
@@ -139,8 +165,8 @@ def fit_linear(om, X, C, loss, seed, cfg):
     t_label = time.perf_counter() - t0
 
     loader = DataLoader(TensorDataset(*tensors), batch_size=cfg.batch_size, shuffle=True)
-    model = nn.Linear(X.shape[1], C.shape[1])
-    coef_init = model.weight.detach().numpy().copy()
+    model = build(X.shape[1], C.shape[1])
+    init = {k: v.detach().numpy().copy() for k, v in model.state_dict().items()}
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     spo = pyepo.func.SPOPlus(om) if loss == "spo+" else None
     epochs = int(np.ceil(cfg.steps / len(loader)))
@@ -156,12 +182,93 @@ def fit_linear(om, X, C, loss, seed, cfg):
             opt.step()
             sched.step()
     t_train = time.perf_counter() - t0
+    return model, init, t_label, t_train
 
+
+def _torch_predict(model):
+    def predict(X):
+        with torch.no_grad():
+            return model(torch.tensor(X, dtype=torch.float32)).numpy()
+    return predict
+
+
+def fit_linear(om, X, C, loss, seed, cfg):
+    """Lineare Regression x -> ĉ (d Ausgänge), trainiert mit MSE oder SPO+ (Variante A).
+
+    Modellinhärente Wichtigkeit von x_j: ‖W[:, j]‖₂ · sd(x_j), also wie stark sich die Vorhersage
+    über alle Kanten bzw. Items ändert, wenn x_j um eine Standardabweichung steigt.
+    """
+    model, init, t_label, t_train = _train(nn.Linear, om, X, C, loss, seed, cfg)
     coef = model.weight.detach().numpy().copy()
     return Fitted(
-        predict=lambda X: model(torch.tensor(X, dtype=torch.float32)).detach().numpy(),
+        predict=_torch_predict(model),
         inherent=np.linalg.norm(coef, axis=0) * X.std(0),
-        coef=coef, coef_init=coef_init, intercept=model.bias.detach().numpy().copy(),
+        coef=coef, coef_init=init["weight"], intercept=model.bias.detach().numpy().copy(),
+        t_label=t_label, t_train=t_train, model=model,
+    )
+
+
+def mlp(p, d, hidden=MLP_PARAMS["hidden"]):
+    """Mehrschichtiges Perzeptron p -> hidden -> d mit ReLU zwischen den Schichten."""
+    layers, width = [], p
+    for h in hidden:
+        layers += [nn.Linear(width, h), nn.ReLU()]
+        width = h
+    return nn.Sequential(*layers, nn.Linear(width, d))
+
+
+def shap_values(predict, X, background, chunk=200_000):
+    """Exakte interventionelle SHAP-Werte über alle 2^p Teilmengen der Merkmale (n × d × p).
+
+    Wert einer Teilmenge S für Beobachtung i: v_i(S) = Mittel über die Hintergrundbeobachtungen b
+    von f(x_i auf S, b sonst). SHAP-Wert φ_ij = Σ_{S ∌ j} |S|! (p − |S| − 1)! / p! · (v_i(S ∪ {j}) − v_i(S)).
+    Bei p = 5 sind das 32 Teilmengen; Kernel SHAP mit allen Teilmengen liefert dieselben Werte.
+    Es gilt Σ_j φ_ij = f(x_i) − Mittel_b f(b).
+    """
+    n, p = X.shape
+    k = len(background)
+    v = []
+    for S in range(2 ** p):
+        on = np.array([(S >> j) & 1 for j in range(p)], dtype=bool)
+        if on.all():
+            v.append(predict(X).astype(np.float64))
+            continue
+        Z = np.repeat(background[None], n, axis=0)  # n × k × p
+        Z[:, :, on] = X[:, None, on]
+        Z = Z.reshape(-1, p)
+        out = np.concatenate([predict(Z[i:i + chunk]) for i in range(0, len(Z), chunk)])
+        v.append(out.reshape(n, k, -1).mean(1, dtype=np.float64))
+    weight = [factorial(s) * factorial(p - s - 1) / factorial(p) for s in range(p)]
+    phi = np.zeros(v[0].shape + (p,))
+    for S in range(2 ** p):
+        s = bin(S).count("1")
+        for j in range(p):
+            if not (S >> j) & 1:
+                phi[:, :, j] += weight[s] * (v[S | 1 << j] - v[S])
+    return phi
+
+
+def shap_background(Xtr, seed):
+    """Hintergrund für SHAP: MLP_PARAMS["shap_background"] zufällige Trainingsbeobachtungen (Seed der Instanz)."""
+    rng = np.random.default_rng(seed)
+    return Xtr[rng.choice(len(Xtr), MLP_PARAMS["shap_background"], replace=False)]
+
+
+def fit_mlp(om, X, C, loss, seed, cfg):
+    """Mehrschichtiges Perzeptron x -> ĉ (Variante C), trainiert mit MSE oder SPO+ wie fit_linear.
+
+    Wichtigkeit (post hoc): exakte SHAP-Werte (``shap_values``) für die Testbeobachtungen, also
+    dieselben Beobachtungen wie bei der PFI; Hintergrund = ``MLP_PARAMS["shap_background"]``
+    zufällige Trainingsbeobachtungen. Je Ausgang und Merkmal der mittlere Betrag (``per_target``),
+    über die d Ausgänge gemittelt (``inherent``), also genauso aggregiert wie bei der EBM. Berechnet
+    wird das in ``_job`` über ``Fitted.explain``, weil nur dort die Testdaten vorliegen.
+    """
+    model, _, t_label, t_train = _train(mlp, om, X, C, loss, seed, replace(cfg, lr=MLP_PARAMS["lr"]))
+    model.eval()
+    predict = _torch_predict(model)
+    background = shap_background(X, seed)
+    return Fitted(
+        predict=predict, explain=lambda Xe: np.abs(shap_values(predict, Xe, background)).mean(0),  # d × p
         t_label=t_label, t_train=t_train, model=model,
     )
 
@@ -188,7 +295,7 @@ def fit_ebm(om, X, C, loss, seed, cfg):
     )
 
 
-FAMILIES = {"linear": fit_linear, "ebm": fit_ebm}
+FAMILIES = {"linear": fit_linear, "ebm": fit_ebm, "mlp": fit_mlp}
 
 
 # --- Bewertung und PFI -------------------------------------------------------
@@ -225,7 +332,14 @@ def pfi(om, predict, X, C, z, a, s, K, seed):
 
 # --- Ein Job: ein Modell (oder die wahre Kostenfunktion) auf einer Instanz ----
 
+def _peak_rss_mb():
+    """Höchster Arbeitsspeicher dieses Prozesses bisher in MB (macOS: Bytes, Linux: KiB)."""
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss / 2**20 if sys.platform == "darwin" else rss / 2**10
+
+
 def _job(cfg, size, seed, deg, family, loss, Xtr, Ctr, Xte, Cte, zte):
+    cpu0 = time.process_time()
     key = dict(problem=cfg.problem, design=cfg.design, size=size, seed=seed, deg=deg,
                noise=cfg.noise, model=family, loss=loss)
     om = ps.opt_model(cfg.problem, cfg.design, size, seed)
@@ -237,13 +351,19 @@ def _job(cfg, size, seed, deg, family, loss, Xtr, Ctr, Xte, Cte, zte):
     else:
         fitted = FAMILIES[family](om, Xtr, Ctr, loss, seed, cfg)
         a, s = ps.scale_fit(fitted.predict(Xtr), Ctr, shift=cfg.problem == "shortest_path")
+        if fitted.explain is not None:  # post hoc auf den Testdaten (MLP: SHAP)
+            t0 = time.perf_counter()
+            fitted.per_target = fitted.explain(Xte)
+            fitted.inherent = fitted.per_target.mean(0)
+            fitted.t_explain = time.perf_counter() - t0
 
     base, t_solve, t_pfi, rows = pfi(om, fitted.predict, Xte, Cte, zte, a, s, cfg.K, seed)
     pred = None if family == "truth" else ((family, loss, seed, deg), fitted.predict(Xte).astype(np.float32))
     model_row = key | dict(mse=base[0], mse_adj=base[1], regret=base[2], scale_a=a, scale_s=s,
                            t_label=fitted.t_label, t_train=fitted.t_train,
-                           t_fit=fitted.t_label + fitted.t_train, t_solve=t_solve,
-                           t_solve_per_instance=t_solve / len(Cte), t_pfi=t_pfi)
+                           t_fit=fitted.t_label + fitted.t_train, t_explain=fitted.t_explain,
+                           t_solve=t_solve, t_solve_per_instance=t_solve / len(Cte), t_pfi=t_pfi,
+                           cpu_s=time.process_time() - cpu0, rss_mb=_peak_rss_mb())
     inherent = fitted.inherent if fitted.inherent is not None else [np.nan] * ps.P
     feature_rows = [key | r | dict(inherent=v) for r, v in zip(rows, inherent)]
 
@@ -326,20 +446,51 @@ def _write_csv(df, path):
     tmp.replace(path)
 
 
-def _map(fn, jobs, n_jobs, label):
-    """Jobs seriell (n_jobs = 1) oder in parallelen Prozessen abarbeiten, mit Fortschrittsanzeige."""
-    results = []
+def _log(log, line):
+    """Zeile mit Zeitstempel an die Logdatei anhängen (log = Pfad oder None)."""
+    if log is not None:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {line}\n")
+
+
+def _map(fn, jobs, n_jobs, label, on_result=None, log=None, describe=None):
+    """Jobs seriell (n_jobs = 1) oder in parallelen Prozessen abarbeiten, mit Fortschrittsanzeige.
+
+    on_result(job, result) läuft im Hauptprozess direkt nach jedem fertigen Job (z. B. Zwischenstand
+    speichern). log: Logdatei, in die je Job eine Fortschrittszeile mit Restzeit und Systemlast
+    geht. describe(job, result) liefert dafür eine kurze Beschreibung des Jobs.
+    Strg+C bricht ab, ohne auf die noch wartenden Jobs zu warten.
+    """
+    results, t0 = [], time.perf_counter()
+
+    def done(i, job, res):
+        results.append(res)
+        if on_result:
+            on_result(job, res)
+        el = time.perf_counter() - t0
+        rest = el / i * (len(jobs) - i)
+        eta = (datetime.now() + timedelta(seconds=rest)).strftime("%H:%M")
+        line = (f"{label}: {i}/{len(jobs)} Jobs, {el / 60:.1f} min, Rest ~{rest / 60:.0f} min "
+                f"(fertig ~{eta}), Last {os.getloadavg()[0]:.1f}")
+        print(f"\r{line}", end="", flush=True)
+        _log(log, line + (f" | {describe(job, res)}" if describe else ""))
+
     if n_jobs == 1:
         _init_worker()
         for i, job in enumerate(jobs, 1):
-            results.append(fn(*job))
-            print(f"\r{label}: {i}/{len(jobs)} Jobs", end="", flush=True)
+            done(i, job, fn(*job))
     else:
-        with ProcessPoolExecutor(n_jobs, mp_context=get_context("spawn"), initializer=_init_worker) as ex:
-            futures = [ex.submit(fn, *job) for job in jobs]
+        ex = ProcessPoolExecutor(n_jobs, mp_context=get_context("spawn"), initializer=_init_worker)
+        try:
+            futures = {ex.submit(fn, *job): job for job in jobs}
             for i, f in enumerate(as_completed(futures), 1):
-                results.append(f.result())
-                print(f"\r{label}: {i}/{len(jobs)} Jobs", end="", flush=True)
+                done(i, futures[f], f.result())
+        except BaseException:
+            ex.shutdown(wait=False, cancel_futures=True)
+            _log(log, f"{label}: abgebrochen nach {len(results)}/{len(jobs)} Jobs")
+            raise
+        ex.shutdown()
     print(flush=True)
     return results
 
@@ -377,8 +528,12 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
 
     n_jobs = None: alle Kerne bis auf zwei. Die Ergebnisse hängen nicht von n_jobs ab, die
     Laufzeiten schon etwas (parallele Prozesse teilen sich Speicherbandbreite); n_jobs steht
-    deshalb in meta.json.
+    deshalb in meta.json, zusammen mit CPU-Zeit und Spitzen-Arbeitsspeicher (``compute``).
+
+    Fortschritt: je fertigem Job eine Zeile mit Restzeit und Systemlast in <root>/run.log
+    (mitlesen mit ``tail -f results/study/run.log``). Zwischenstand: siehe _jobs.nosync unten.
     """
+    log = root / "run.log"
     for fam, _ in cfg.models:
         if fam not in FAMILIES:
             raise ValueError(f"unbekannte Modellfamilie {fam!r}; verfügbar: {list(FAMILIES)}")
@@ -399,6 +554,7 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
         if done:
             print(f"{cfg.problem} size {size}: ergänze {', '.join(f'{f}:{l}' for f, l in todo)}", flush=True)
         t_start = time.perf_counter()
+        label = f"{cfg.design}/{cfg.problem} size {size}"
         jobs, instances = [], []
         for seed, deg in product(cfg.seeds, cfg.degs):
             om = ps.opt_model(cfg.problem, cfg.design, size, seed)
@@ -409,7 +565,36 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
             instances.append(instance_row(cfg, size, seed, deg, Wte))
             jobs += [(cfg, size, seed, deg, fam, loss, Xtr, Ctr, Xte, Cte, zte) for fam, loss in todo]
 
-        results = _map(_job, jobs, n_jobs, f"{cfg.problem} size {size}")
+        # Zwischenstand: jeder fertige Job landet sofort als Datei in _jobs.nosync/ (iCloud
+        # synchronisiert .nosync-Ordner nicht). Nach einem Abbruch übernimmt der nächste Aufruf
+        # diese Jobs und rechnet nur den Rest. Nach dem Schreiben der Tabellen wird der Ordner gelöscht.
+        part = target / "_jobs.nosync"
+        stamp = json.dumps(dict(config=asdict(replace(cfg, sizes=(size,), models=tuple(todo))),
+                                ebm_params=EBM_PARAMS, mlp_params=MLP_PARAMS), sort_keys=True, default=list)
+        if overwrite or not (part / "stamp.json").exists() or (part / "stamp.json").read_text() != stamp:
+            shutil.rmtree(part, ignore_errors=True)
+        part.mkdir(parents=True, exist_ok=True)
+        (part / "stamp.json").write_text(stamp)
+        job_file = lambda job: part / f"s{job[2]}_d{job[3]}_{job[4]}_{job[5].replace('+', 'plus')}.pkl"
+        resumed = [pickle.loads(job_file(j).read_bytes()) for j in jobs if job_file(j).exists()]
+        jobs = [j for j in jobs if not job_file(j).exists()]
+
+        def checkpoint(job, res):
+            tmp = job_file(job).with_suffix(".tmp")
+            tmp.write_bytes(pickle.dumps(res))
+            tmp.replace(job_file(job))
+
+        def describe(job, res):
+            row = res[0][0]
+            return (f"{job[4]}:{job[5]} s{job[2]} d{job[3]}: Regret {row['regret']:.4f}, "
+                    f"Training {row['t_fit']:.1f} s, PFI {row['t_pfi']:.1f} s, CPU {row['cpu_s']:.1f} s, "
+                    f"Speicher {row['rss_mb']:.0f} MB")
+
+        _log(log, f"{label}: Start, {len(jobs)} Jobs ({', '.join(f'{f}:{l}' for f, l in todo)}), "
+                  f"{n_jobs} Prozesse" + (f", {len(resumed)} Jobs aus Zwischenstand übernommen" if resumed else ""))
+        if resumed:
+            print(f"{label}: {len(resumed)} Jobs aus Zwischenstand übernommen", flush=True)
+        results = resumed + _map(_job, jobs, n_jobs, label, on_result=checkpoint, log=log, describe=describe)
 
         order = ["seed", "deg", "model", "loss"]
         target.mkdir(parents=True, exist_ok=True)
@@ -427,15 +612,27 @@ def run(cfg, n_jobs=None, overwrite=False, root=RESULTS):
             for f in target.glob("predictions_*.npz"):
                 f.unlink()  # Reste eines früheren Laufs (overwrite)
         _save_predictions(target, [r[4] for r in results])
+        wall = time.perf_counter() - t_start
+        rows = [r[0][0] for r in results]
+        cpu = sum(r["cpu_s"] for r in rows)
+        compute = dict(cpu_time_s=cpu, cpu_time_by_model_s={f"{f}:{l}": sum(r["cpu_s"] for r in rows
+                                                                          if (r["model"], r["loss"]) == (f, l))
+                                                          for f, l in todo},
+                       peak_rss_mb=max(r["rss_mb"] for r in rows), resumed_jobs=len(resumed),
+                       utilization=None if resumed else cpu / (wall * n_jobs))  # Anteil der genutzten Prozesse
         run_meta = dict(config=asdict(replace(cfg, sizes=(size,))), models=[list(m) for m in todo],
-                        ebm_params=EBM_PARAMS, n_jobs=n_jobs, wall_time_s=time.perf_counter() - t_start,
-                        finished=datetime.now().isoformat(timespec="seconds"), hardware=hardware())
+                        ebm_params=EBM_PARAMS, mlp_params=MLP_PARAMS, n_jobs=n_jobs, wall_time_s=wall,
+                        compute=compute, finished=datetime.now().isoformat(timespec="seconds"),
+                        hardware=hardware())
         if old_meta:
             old_meta.setdefault("additional_runs", []).append(run_meta)
             run_meta = old_meta
         (target / "meta.json").write_text(json.dumps(run_meta, indent=2, ensure_ascii=False))
-        print(f"{cfg.problem} size {size}: fertig in {(time.perf_counter() - t_start) / 60:.1f} min -> {target}",
-              flush=True)
+        shutil.rmtree(part, ignore_errors=True)
+        msg = (f"{label}: fertig in {wall / 60:.1f} min, CPU {cpu / 3600:.2f} h, "
+               f"Spitze {compute['peak_rss_mb']:.0f} MB je Prozess")
+        _log(log, msg)
+        print(f"{msg} -> {target}", flush=True)
 
 
 def _cfg_from_meta(c):
@@ -630,10 +827,10 @@ def plot_relative(problem, pq, ref="linear_mse", design="pyepo", root=RESULTS):
 # --- Laden und Auswertung ------------------------------------------------------
 
 NAMES = {"linear_mse": "lin. Regression, MSE", "linear_spo+": "lin. Regression, SPO+", "ebm_mse": "EBM, MSE",
-         "truth": "wahre Kosten"}
+         "mlp_mse": "MLP, MSE", "mlp_spo+": "MLP, SPO+", "truth": "wahre Kosten"}
 COLORS = {"linear_mse": ps.COLORS["mse"], "linear_spo+": ps.COLORS["spo+"], "ebm_mse": "#2e9e6b",
-          "truth": ps.COLORS["oracle"]}
-PAIRS = [("linear_mse", "linear_spo+")]  # gleiche Familie, verschiedene Trainingsziele
+          "mlp_mse": "#7b4fc9", "mlp_spo+": "#c43b7c", "truth": ps.COLORS["oracle"]}
+PAIRS = [("linear_mse", "linear_spo+"), ("mlp_mse", "mlp_spo+")]  # gleiche Familie, verschiedene Trainingsziele
 
 
 def load(problem, table="models", design="pyepo", root=RESULTS):
@@ -690,7 +887,8 @@ def plot_regret(problem, design="pyepo", root=RESULTS, metric="regret", ylabel="
 def runtimes(problem, design="pyepo", root=RESULTS):
     """Mittlere Laufzeiten in Sekunden je Instanzgröße und Modell (ohne wahre Kosten)."""
     m = load(problem, "models", design, root)
-    cols = ["t_label", "t_train", "t_fit", "t_solve", "t_solve_per_instance", "t_pfi"]
+    cols = [c for c in ["t_label", "t_train", "t_fit", "t_explain", "t_solve", "t_solve_per_instance", "t_pfi",
+                        "cpu_s", "rss_mb"] if c in m]  # t_explain, cpu_s, rss_mb erst seit Variante C
     return m[m.name != "truth"].groupby(["size", "name"])[cols].mean()
 
 
@@ -704,7 +902,7 @@ def plot_instance_pfi(problem, size, seed, deg, design="pyepo", root=RESULTS, na
     f = f[(f["size"] == size) & (f.seed == seed) & (f.deg == deg)].copy()
     f["inherent"] = f.inherent / f.groupby("name").inherent.transform("sum")
     panels = [("d_mse_adj", "ΔMSE (skalenbereinigt)"), ("d_regret", "ΔRegret"),
-              ("inherent", "modellinhärent (Anteil)")]
+              ("inherent", "modellinhärent bzw. SHAP (Anteil)")]
     names = [n for n in NAMES if n in set(f.name) and (names is None or n in names)]
     xs, width = np.arange(len(FEATURES)), 0.8 / len(names)
     fig, axes = plt.subplots(1, 3, figsize=(13, 3.3))
@@ -740,8 +938,10 @@ def agreement(problem, design="pyepo", root=RESULTS, models=None):
 
     Vergleiche (Spalte ``vergleich``):
     - "ΔMSE vs. ΔRegret": zwei Maße am selben Modell (geht für jedes Modell, auch nur-MSE-Varianten)
-    - "modellinhärent vs. ΔMSE": gibt die PFI die modellinhärente Wichtigkeit wieder
-      (Koeffizienten bzw. EBM)?
+    - "modellinhärent vs. ΔMSE" bzw. "SHAP vs. ΔMSE" (MLP): gibt die PFI die modellspezifische
+      Wichtigkeit wieder (Koeffizienten, EBM-Formfunktionen bzw. SHAP)?
+    - "modellinhärent vs. ΔRegret" bzw. "SHAP vs. ΔRegret": zeigt die modellspezifische Wichtigkeit,
+      was für die Entscheidung dieses Modells relevant ist?
     - "MSE vs. SPO+ (…)": zwei Modelle, gleiches Maß (nur wo beide Trainingsziele vorliegen)
     - "Modell vs. wahre Kosten (ΔRegret)": trifft das Modell die tatsächliche Entscheidungsrelevanz?
     Kennzahlen: top_rank = Rang des wichtigsten Merkmals der ersten Rangfolge in der zweiten
@@ -764,14 +964,59 @@ def agreement(problem, design="pyepo", root=RESULTS, models=None):
         for n, d in w.items():
             add(k, "ΔMSE vs. ΔRegret", n, d.d_mse_adj, d.d_regret)
             if d.inherent.notna().all():
-                add(k, "modellinhärent vs. ΔMSE", n, d.inherent, d.d_mse_adj)
+                inh = _inherent_label(n)
+                add(k, f"{inh} vs. ΔMSE", n, d.inherent, d.d_mse_adj)
+                add(k, f"{inh} vs. ΔRegret", n, d.inherent, d.d_regret)
             if n != "truth" and "truth" in w:
                 add(k, "Modell vs. wahre Kosten (ΔRegret)", n, d.d_regret, w["truth"].d_regret)
         for a, b in PAIRS:
             if a in w and b in w:
-                for col, lab in [("d_mse_adj", "ΔMSE"), ("d_regret", "ΔRegret"), ("inherent", "Koeffizienten")]:
+                inh = "Koeffizienten" if a.startswith("linear") else _inherent_label(a)
+                for col, lab in [("d_mse_adj", "ΔMSE"), ("d_regret", "ΔRegret"), ("inherent", inh)]:
                     add(k, f"MSE vs. SPO+ ({lab})", f"{a} / {b}", w[a][col], w[b][col])
     return pd.DataFrame(rows)
+
+
+def _inherent_label(name):
+    return "SHAP" if name.startswith("mlp") else "modellinhärent"
+
+
+def explanation_check(problem, design="pyepo", root=RESULTS, models=None):
+    """Welche Erklärung eines Modells trifft die wahre Relevanz? (SHAP bzw. modellinhärent vs. PFI)
+
+    Je Instanz und Modell drei Rangfolgen der Merkmale (Spalte ``erklaerung``): modellspezifisch
+    (SHAP beim MLP, Koeffizienten bzw. Formfunktionen sonst), PFI ΔMSE und PFI ΔRegret. Jede wird
+    mit zwei Referenzen der wahren Kostenfunktion E[c|x] verglichen (Spalte ``referenz``):
+    ΔMSE der wahren Kosten (Relevanz für die Vorhersage) und ΔRegret der wahren Kosten (Relevanz für
+    die Entscheidung). Kennzahl top_rank wie bei ``agreement``.
+    """
+    f = load(problem, "features", design, root)
+    if models is not None:
+        f = f[f.name.isin(list(models) + ["truth"])]
+    keys = ["size", "seed", "deg"]
+    rows = []
+    for k, g in f.groupby(keys):
+        w = {n: d.set_index("feature").loc[FEATURES] for n, d in g.groupby("name")}
+        if "truth" not in w:
+            continue
+        refs = {"wahre Kosten ΔMSE": w["truth"].d_mse_adj, "wahre Kosten ΔRegret": w["truth"].d_regret}
+        for n, d in w.items():
+            if n == "truth":
+                continue
+            expl = {"PFI ΔMSE": d.d_mse_adj, "PFI ΔRegret": d.d_regret}
+            if d.inherent.notna().all():
+                expl = {_inherent_label(n): d.inherent} | expl
+            for e, a in expl.items():
+                for r, b in refs.items():
+                    rows.append(dict(zip(keys, k)) | dict(modell=n, erklaerung=e, referenz=r,
+                                                          top_rank=_top_rank(a, b)))
+    return pd.DataFrame(rows)
+
+
+def explanation_summary(ex, by=()):
+    """Anteil gleicher Top-Merkmale (top_same) je Modell, Erklärung und Referenz, gemittelt über Instanzen."""
+    g = ex.assign(top_same=ex.top_rank == 0).groupby(["modell", "erklaerung", "referenz", *by])
+    return g.agg(top_same=("top_same", "mean"), top_rank=("top_rank", "mean")).round(2)
 
 
 def agreement_summary(agr, by=("size", "deg")):
@@ -797,7 +1042,7 @@ def coef_check(problem, design="pyepo", root=RESULTS):
 
 
 def term_check(problem, design="pyepo", root=RESULTS):
-    """EBM je Instanz: Trifft die Wichtigkeit je Ausgang die wahre Struktur B des Generators?
+    """EBM und MLP je Instanz: Trifft die Wichtigkeit je Ausgang (Formfunktion bzw. SHAP) die wahre Struktur B?
 
     Im PyEPO-Generator hängen die Kosten c_e nur von den Merkmalen mit B[e, j] = 1 ab.
     - share_true: Anteil der Wichtigkeit, der auf diese Merkmale fällt (1 = nur auf ihnen)
@@ -851,6 +1096,41 @@ def plot_ebm_shapes(problem, size, seed, deg, targets=(0, 1, 2), cfg=None):
     return fig
 
 
+def plot_shap_dependence(problem, size, seed, deg, targets=(0, 1, 2), cfg=None, n=500):
+    """SHAP-Werte des MLP für einige Ausgänge einer Instanz: φ_ej gegen x_j, je Trainingsziel eine Zeile.
+
+    Gegenstück zu den Formfunktionen der EBM. Farbig: Das Merkmal wirkt laut B auf diesen Ausgang,
+    grau: wirkt nicht (die SHAP-Werte sollten dann nahe null liegen). Streuung bei gleichem x_j
+    entsteht durch Wechselwirkungen mit anderen Merkmalen. Trainiert beide MLPs dafür neu
+    (``fit_instance``) und erklärt n Testbeobachtungen.
+    """
+    cfg = cfg or Config(problem=problem)
+    _, B, _, _ = ps.structure(problem, cfg.design, size, seed)
+    X, _, _ = ps.make_data(problem, cfg.design, size, cfg.n_test + cfg.n_train, deg, cfg.noise, seed)
+    Xe = X[:min(n, cfg.n_test)]
+    losses = ["mse", "spo+"]
+    fig, axes = plt.subplots(len(losses), len(targets), figsize=(4.2 * len(targets), 3.1 * len(losses)),
+                             squeeze=False)
+    for row, loss in zip(axes, losses):
+        fitted, Xtr = fit_instance(problem, size, seed, deg, "mlp", loss, cfg)
+        phi = shap_values(fitted.predict, Xe, shap_background(Xtr, seed))  # n × d × p
+        for ax, e in zip(row, targets):
+            for j, name in enumerate(FEATURES):
+                ax.scatter(Xe[:, j], phi[:, e, j], s=4, alpha=0.5, label=name if B[e, j] else f"{name} (wirkt nicht)",
+                           color=plt.cm.tab10(j) if B[e, j] else "0.75", zorder=2 if B[e, j] else 1)
+            active = ", ".join(nm for j, nm in enumerate(FEATURES) if B[e, j]) or "keins"
+            ax.set_title(f"{NAMES['mlp_' + loss]}: Ausgang {e}, laut B wirken: {active}", fontsize=8.5)
+            ax.axhline(0, color="black", lw=0.6)
+            ax.grid(alpha=0.3)
+        row[0].set_ylabel("SHAP-Wert")
+        row[0].legend(frameon=False, fontsize=7, markerscale=3)
+    for ax in axes[-1]:
+        ax.set_xlabel("Merkmalswert")
+    fig.suptitle(f"SHAP-Werte des MLP: {problem}, Größe {size}, Seed {seed}, deg {deg}", fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
 def instance_table(problem, design="pyepo", root=RESULTS):
     """Ergebnistabelle je Problem: Zeilen = Instanzen (size, seed, deg), Spalten = Güte, Laufzeit, Top-Merkmale.
 
@@ -870,19 +1150,24 @@ def instance_table(problem, design="pyepo", root=RESULTS):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--problem", choices=list(DEFAULT_SIZES), required=True)
+    ap.add_argument("--problem", choices=list(DEFAULT_SIZES), nargs="+", required=True,
+                    help="ein oder mehrere Probleme, nacheinander gerechnet")
+    ap.add_argument("--design", choices=["pyepo", "planted"], nargs="+", default=["pyepo"],
+                    help="Generator(en): pyepo (Standard) und/oder planted (eigener Generator aus der Vorstudie)")
     ap.add_argument("--sizes", type=int, nargs="+", help="Instanzgrößen (Standard: SP 5 10, KS 16 32)")
     ap.add_argument("--seeds", type=int, default=10, help="Anzahl Seeds je Instanzgröße (0, 1, …)")
     ap.add_argument("--degs", type=int, nargs="+", help="Polynomgrade (Standard: 1 2 4 6)")
     ap.add_argument("--models", nargs="+", metavar="FAMILIE:VERLUST",
-                    help="Modelle, z. B. ebm:mse (Standard: linear:mse linear:spo+); "
+                    help="Modelle, z. B. ebm:mse mlp:mse mlp:spo+ (Standard: linear:mse linear:spo+); "
                          "vorhandene Modelle werden übersprungen")
     ap.add_argument("--n-jobs", type=int, help="parallele Prozesse (Standard: Kerne − 2)")
     ap.add_argument("--quick", action="store_true", help="Funktionstest mit Mini-Raster, schreibt nach results/study_quick")
     ap.add_argument("--overwrite", action="store_true", help="vorhandene Ergebnisse neu berechnen")
     args = ap.parse_args()
 
-    kw = dict(problem=args.problem, seeds=tuple(range(args.seeds)))
+    if args.sizes and len(args.problem) > 1:
+        ap.error("--sizes gilt für alle Probleme; mit --sizes nur ein Problem angeben")
+    kw = dict(seeds=tuple(range(args.seeds)))
     if args.sizes:
         kw["sizes"] = tuple(args.sizes)
     if args.degs:
@@ -893,7 +1178,10 @@ def main():
     if args.quick:
         kw |= QUICK
         root = QUICK_RESULTS
-    run(Config(**kw), n_jobs=args.n_jobs, overwrite=args.overwrite or args.quick, root=root)
+    for design in args.design:
+        for problem in args.problem:
+            run(Config(problem=problem, design=design, **kw), n_jobs=args.n_jobs,
+                overwrite=args.overwrite or args.quick, root=root)
 
 
 if __name__ == "__main__":
