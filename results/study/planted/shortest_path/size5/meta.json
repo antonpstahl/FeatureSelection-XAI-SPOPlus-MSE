@@ -1,0 +1,125 @@
+{
+  "config": {
+    "problem": "shortest_path",
+    "sizes": [
+      5
+    ],
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "degs": [
+      1,
+      2,
+      4,
+      6
+    ],
+    "noise": 0.5,
+    "n_train": 1000,
+    "n_test": 1000,
+    "K": 10,
+    "steps": 3000,
+    "lr": 0.01,
+    "batch_size": 32,
+    "design": "planted",
+    "models": [
+      [
+        "linear",
+        "mse"
+      ],
+      [
+        "linear",
+        "spo+"
+      ],
+      [
+        "ebm",
+        "mse"
+      ],
+      [
+        "mlp",
+        "mse"
+      ],
+      [
+        "mlp",
+        "spo+"
+      ]
+    ]
+  },
+  "models": [
+    [
+      "linear",
+      "mse"
+    ],
+    [
+      "linear",
+      "spo+"
+    ],
+    [
+      "ebm",
+      "mse"
+    ],
+    [
+      "mlp",
+      "mse"
+    ],
+    [
+      "mlp",
+      "spo+"
+    ],
+    [
+      "truth",
+      "none"
+    ]
+  ],
+  "ebm_params": {
+    "interactions": 0,
+    "n_jobs": 1
+  },
+  "mlp_params": {
+    "hidden": [
+      64,
+      64
+    ],
+    "lr": 0.001,
+    "shap_background": 100
+  },
+  "n_jobs": 12,
+  "wall_time_s": 222.2792612919584,
+  "compute": {
+    "cpu_time_s": 2295.7483429999997,
+    "cpu_time_by_model_s": {
+      "linear:mse": 87.04359899999993,
+      "linear:spo+": 246.68837200000007,
+      "ebm:mse": 1523.399761,
+      "mlp:mse": 109.77710000000003,
+      "mlp:spo+": 258.584616,
+      "truth:none": 70.25489499999996
+    },
+    "peak_rss_mb": 554.953125,
+    "resumed_jobs": 0,
+    "utilization": 0.8606847116761942
+  },
+  "finished": "2026-12-09T17:46:44",
+  "hardware": {
+    "cpu": "Apple M4 Pro",
+    "cores": 14,
+    "ram_gb": 24.0,
+    "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "python": "3.13.14",
+    "packages": {
+      "torch": "2.15.0",
+      "pyepo": "2.2.7",
+      "gurobipy": "13.0.3",
+      "numpy": "2.5.5",
+      "interpret-core": "0.7.8"
+    }
+  }
+}

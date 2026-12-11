@@ -124,6 +124,111 @@
           "interpret-core": "0.7.8"
         }
       }
+    },
+    {
+      "config": {
+        "problem": "knapsack",
+        "sizes": [
+          16
+        ],
+        "seeds": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "degs": [
+          1,
+          2,
+          4,
+          6
+        ],
+        "noise": 0.5,
+        "n_train": 1000,
+        "n_test": 1000,
+        "K": 10,
+        "steps": 3000,
+        "lr": 0.01,
+        "batch_size": 32,
+        "design": "pyepo",
+        "models": [
+          [
+            "linear",
+            "mse"
+          ],
+          [
+            "linear",
+            "spo+"
+          ],
+          [
+            "ebm",
+            "mse"
+          ],
+          [
+            "mlp",
+            "mse"
+          ],
+          [
+            "mlp",
+            "spo+"
+          ]
+        ]
+      },
+      "models": [
+        [
+          "mlp",
+          "mse"
+        ],
+        [
+          "mlp",
+          "spo+"
+        ]
+      ],
+      "ebm_params": {
+        "interactions": 0,
+        "n_jobs": 1
+      },
+      "mlp_params": {
+        "hidden": [
+          64,
+          64
+        ],
+        "lr": 0.001,
+        "shap_background": 100
+      },
+      "n_jobs": 12,
+      "wall_time_s": 566.3747117500752,
+      "compute": {
+        "cpu_time_s": 4825.601817,
+        "cpu_time_by_model_s": {
+          "mlp:mse": 1791.527422,
+          "mlp:spo+": 3034.074395
+        },
+        "peak_rss_mb": 535.5,
+        "resumed_jobs": 0,
+        "utilization": 0.7100131351334942
+      },
+      "finished": "2026-12-09T17:01:20",
+      "hardware": {
+        "cpu": "Apple M4 Pro",
+        "cores": 14,
+        "ram_gb": 24.0,
+        "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.14",
+        "packages": {
+          "torch": "2.15.0",
+          "pyepo": "2.2.7",
+          "gurobipy": "13.0.3",
+          "numpy": "2.5.5",
+          "interpret-core": "0.7.8"
+        }
+      }
     }
   ]
 }
