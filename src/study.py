@@ -819,7 +819,7 @@ def plot_relative(problem, pq, ref="linear_mse", design="pyepo", root=RESULTS):
         ax.grid(alpha=0.3, which="both")
         _plain_log_labels(ax)
     axes[0].legend(frameon=False, fontsize=8)
-    fig.suptitle(f"{problem}: relativ zu {NAMES.get(ref, ref)} (unter 1 = besser), Mittel über Seeds und Größen", fontsize=10)
+    fig.suptitle(f"{design} / {problem}: relativ zu {NAMES.get(ref, ref)} (unter 1 = besser), Mittel über Seeds und Größen", fontsize=10)
     fig.tight_layout()
     return fig
 
@@ -833,10 +833,12 @@ COLORS = {"linear_mse": ps.COLORS["mse"], "linear_spo+": ps.COLORS["spo+"], "ebm
 PAIRS = [("linear_mse", "linear_spo+"), ("mlp_mse", "mlp_spo+")]  # gleiche Familie, verschiedene Trainingsziele
 
 
-def load(problem, table="models", design="pyepo", root=RESULTS):
+def load(problem, table="models", design="pyepo", root=RESULTS, models=None):
     """Eine Tabelle (models | features | coef | terms | instances) über alle Instanzgrößen eines Problems.
 
     Spalte ``name`` = Familie und Trainingsziel (z. B. "linear_spo+") bzw. "truth".
+    models: nur diese Modelle (Namen wie "ebm_mse"); die wahren Kosten bleiben immer dabei.
+    Die Notebooks der Varianten zeigen so nur ihre eigenen Modelle, auch wenn die Tabellen mehr enthalten.
     """
     files = sorted((root / design / problem).glob(f"size*/{table}.csv"))
     if not files:
@@ -844,6 +846,8 @@ def load(problem, table="models", design="pyepo", root=RESULTS):
     df = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
     if "model" in df:
         df["name"] = np.where(df.model == "truth", "truth", df.model + "_" + df.loss)
+        if models is not None:
+            df = df[df.name.isin(list(models) + ["truth"])].reset_index(drop=True)
     return df
 
 
@@ -857,16 +861,16 @@ def _mean_ci(s):
     return f"{s.mean():.4f} ± {ps.ci95(s):.4f}"
 
 
-def performance(problem, design="pyepo", root=RESULTS, metrics=("regret", "mse_adj")):
+def performance(problem, design="pyepo", root=RESULTS, metrics=("regret", "mse_adj"), models=None):
     """Güte je Instanzgröße, deg und Modell: Mittel ± 95-%-KI über die Seeds."""
-    m = load(problem, "models", design, root)
+    m = load(problem, "models", design, root, models)
     t = m.groupby(["size", "deg", "name"])[list(metrics)].agg(_mean_ci)
     return t.unstack("name")
 
 
-def plot_regret(problem, design="pyepo", root=RESULTS, metric="regret", ylabel="normierter Regret"):
+def plot_regret(problem, design="pyepo", root=RESULTS, metric="regret", ylabel="normierter Regret", models=None):
     """Regret über deg, je Instanzgröße ein Feld; Linien je Modell mit 95-%-KI über die Seeds."""
-    m = load(problem, "models", design, root)
+    m = load(problem, "models", design, root, models)
     sizes = sorted(m["size"].unique())
     fig, axes = plt.subplots(1, len(sizes), figsize=(4.5 * len(sizes), 3.5), sharey=True, squeeze=False)
     for ax, size in zip(axes[0], sizes):
@@ -874,7 +878,7 @@ def plot_regret(problem, design="pyepo", root=RESULTS, metric="regret", ylabel="
             s = g.groupby("deg")[metric].agg(["mean", ps.ci95])
             ax.errorbar(s.index, s["mean"], yerr=s["ci95"], label=NAMES.get(name, name),
                         color=COLORS.get(name), marker="o", capsize=3, ls="--" if name == "truth" else "-")
-        ax.set_title(f"{problem}, Größe {size}", fontsize=10)
+        ax.set_title(f"{design} / {problem}, Größe {size}", fontsize=10)
         ax.set_xlabel("deg")
         ax.set_xticks(sorted(m.deg.unique()))
         ax.grid(alpha=0.3)
@@ -884,9 +888,9 @@ def plot_regret(problem, design="pyepo", root=RESULTS, metric="regret", ylabel="
     return fig
 
 
-def runtimes(problem, design="pyepo", root=RESULTS):
+def runtimes(problem, design="pyepo", root=RESULTS, models=None):
     """Mittlere Laufzeiten in Sekunden je Instanzgröße und Modell (ohne wahre Kosten)."""
-    m = load(problem, "models", design, root)
+    m = load(problem, "models", design, root, models)
     cols = [c for c in ["t_label", "t_train", "t_fit", "t_explain", "t_solve", "t_solve_per_instance", "t_pfi",
                         "cpu_s", "rss_mb"] if c in m]  # t_explain, cpu_s, rss_mb erst seit Variante C
     return m[m.name != "truth"].groupby(["size", "name"])[cols].mean()
@@ -918,7 +922,7 @@ def plot_instance_pfi(problem, size, seed, deg, design="pyepo", root=RESULTS, na
         ax.set_title(title, fontsize=10)
         ax.grid(axis="y", alpha=0.3)
     axes[0].legend(frameon=False, fontsize=8)
-    fig.suptitle(f"{problem}, Größe {size}, Seed {seed}, deg {deg} (Fehlerbalken: Sd über Permutationen)", fontsize=10)
+    fig.suptitle(f"{design} / {problem}, Größe {size}, Seed {seed}, deg {deg} (Fehlerbalken: Sd über Permutationen)", fontsize=10)
     fig.tight_layout()
     return fig
 
@@ -1041,15 +1045,15 @@ def coef_check(problem, design="pyepo", root=RESULTS):
     return pd.DataFrame(rows).groupby(["size", "deg", "name"])[["corr_true_b", "corr_init", "rel_change"]].mean().round(3)
 
 
-def term_check(problem, design="pyepo", root=RESULTS):
+def term_check(problem, design="pyepo", root=RESULTS, models=None):
     """EBM und MLP je Instanz: Trifft die Wichtigkeit je Ausgang (Formfunktion bzw. SHAP) die wahre Struktur B?
 
-    Im PyEPO-Generator hängen die Kosten c_e nur von den Merkmalen mit B[e, j] = 1 ab.
+    In beiden Generatoren hängen die Kosten c_e nur von den Merkmalen mit B[e, j] = 1 ab.
     - share_true: Anteil der Wichtigkeit, der auf diese Merkmale fällt (1 = nur auf ihnen)
     - share_b: Anteil der Einsen in B, also der Wert von share_true bei gleichmäßig verteilter Wichtigkeit
     - corr_true_b: Korrelation der Wichtigkeit je Ausgang und Merkmal mit B (wie bei ``coef_check``)
     """
-    t = load(problem, "terms", design, root)
+    t = load(problem, "terms", design, root, models)
     keys = ["size", "deg", "seed", "name"]
     rows = [dict(zip(keys, k), share_true=g.importance[g.true_b == 1].sum() / g.importance.sum(),
                  share_b=g.true_b.mean(), corr_true_b=np.corrcoef(g.importance, g.true_b)[0, 1])
@@ -1091,7 +1095,7 @@ def plot_ebm_shapes(problem, size, seed, deg, targets=(0, 1, 2), cfg=None):
         ax.grid(alpha=0.3)
     axes[0, 0].set_ylabel("Beitrag zur Vorhersage")
     axes[0, 0].legend(frameon=False, fontsize=8)
-    fig.suptitle(f"EBM-Formfunktionen: {problem}, Größe {size}, Seed {seed}, deg {deg}", fontsize=10)
+    fig.suptitle(f"EBM-Formfunktionen: {cfg.design} / {problem}, Größe {size}, Seed {seed}, deg {deg}", fontsize=10)
     fig.tight_layout()
     return fig
 
@@ -1126,20 +1130,20 @@ def plot_shap_dependence(problem, size, seed, deg, targets=(0, 1, 2), cfg=None, 
         row[0].legend(frameon=False, fontsize=7, markerscale=3)
     for ax in axes[-1]:
         ax.set_xlabel("Merkmalswert")
-    fig.suptitle(f"SHAP-Werte des MLP: {problem}, Größe {size}, Seed {seed}, deg {deg}", fontsize=10)
+    fig.suptitle(f"SHAP-Werte des MLP: {cfg.design} / {problem}, Größe {size}, Seed {seed}, deg {deg}", fontsize=10)
     fig.tight_layout()
     return fig
 
 
-def instance_table(problem, design="pyepo", root=RESULTS):
+def instance_table(problem, design="pyepo", root=RESULTS, models=None):
     """Ergebnistabelle je Problem: Zeilen = Instanzen (size, seed, deg), Spalten = Güte, Laufzeit, Top-Merkmale.
 
     Je Modell das Merkmal mit dem größten ΔMSE (skalenbereinigt) und mit dem größten ΔRegret.
     """
     keys = ["size", "seed", "deg"]
-    m = load(problem, "models", design, root)
+    m = load(problem, "models", design, root, models)
     perf = m.pivot_table(index=keys, columns="name", values=["regret", "mse_adj", "t_fit", "t_solve"])
-    f = load(problem, "features", design, root)
+    f = load(problem, "features", design, root, models)
     top = f.loc[f.groupby(keys + ["name"]).d_mse_adj.idxmax()].set_index(keys + ["name"]).feature
     top_r = f.loc[f.groupby(keys + ["name"]).d_regret.idxmax()].set_index(keys + ["name"]).feature
     tops = pd.concat({"top_d_mse_adj": top.unstack("name"), "top_d_regret": top_r.unstack("name")}, axis=1)
